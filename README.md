@@ -8,7 +8,8 @@ Temperature monitor for JMGO laser projectors (N5 / N5S / IRIS / N3 series).
 
 ## What it shows
 - DMD, laser modules, lens and CPU temperatures with the firmware's own protection thresholds
-  (read from the projector's firmware, per model);
+  (read from the projector's firmware, per model); when firmware provides separate DMD dimming
+  and shutdown thresholds, both are shown;
 - fan speed (rpm) and duty, the temperature the fans hold;
 - brightness level, aperture (N5S Ultra Max / IRIS), AL 2.0;
 - 1-hour charts, a compact overlay on top of the film and overheat warnings (APK).
@@ -59,8 +60,9 @@ choose, sets the fan temperature target, which the firmware resets on reboot. Pr
 ## По-русски
 
 Приложение для проекторов JMGO: температуры DMD, лазеров, объектива и процессора с порогами защиты
-из прошивки этого проектора, обороты вентиляторов, яркость и диафрагма, графики за час,
-компактное окно поверх фильма и предупреждения о перегреве.
+из прошивки этого проектора, обороты вентиляторов, яркость и диафрагма, графики за час.
+Если прошивка задает отдельные пороги снижения яркости и отключения DMD, показываются оба.
+Компактное окно поверх фильма и предупреждения о перегреве.
 
 - **APK** — ставится на проектор. С версии 1.5 может по желанию менять температуру лазеров,
   которую держат вентиляторы (сбрасывается при перезагрузке, если не включено «Сохранять после

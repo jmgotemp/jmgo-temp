@@ -37,11 +37,12 @@ public class WatchService extends Service implements Monitor.Listener {
     /** экран приложения открыт (onResume..onPause) */
     static volatile boolean appVisible;
 
-    static final int THR = 1, DMD = 2, LASER = 4, FAN = 8, CPU = 16;
+    static final int THR = 1, DMD = 2, LASER = 4, FAN = 8, CPU = 16, DMD_DIM = 32, DMD_OFF = 64;
+    static final int DMD_ALL = DMD | DMD_DIM | DMD_OFF;
     /** ключи настроек (по умолчанию все включено); «watch» — следить в фоне вообще */
     // «вентилятор стоит» в фоне убрано в 1.4.1 (см. problems), поэтому w_fan здесь больше нет
     static final String[] KEYS = {"w_thr", "w_dmd", "w_las", "w_cpu"};
-    static final int[] BITS = {THR, DMD, LASER, CPU};
+    static final int[] BITS = {THR, DMD_ALL, LASER, CPU};
 
     /** Процессор «перегрет» с той же температуры, с какой экран приложения красит его красным, но не ближе 10 °C к троттлингу. */
     static int cpuHot(int trip) { return Math.min(100, trip - 10); }
@@ -92,13 +93,25 @@ public class WatchService extends Service implements Monitor.Listener {
     }
 
     /** Что из проблем есть сейчас. Пороги — те же, что на экране приложения, но с меньшим запасом, чтобы не мешать фильму. */
-    static int problems(Double dmd, double dmdOff, Double laser, double laserDim, boolean throttled,
+    private static boolean validLim(double v) { return !Double.isNaN(v) && !Double.isInfinite(v) && v > 0; }
+
+    static int dmdMask(Double dmd, double dmdDim, double dmdOff) {
+        if (dmd == null) return 0;
+        boolean hasOff = validLim(dmdOff), hasDim = validLim(dmdDim) && (!hasOff || dmdDim < dmdOff);
+        if (hasOff && dmd >= dmdOff) return DMD | (hasDim ? DMD_DIM : 0) | DMD_OFF;
+        if (hasDim && dmd >= dmdDim) return DMD | DMD_DIM;
+        double first = hasDim ? dmdDim : dmdOff;
+        if (validLim(first) && dmd >= first - 3) return DMD;
+        return 0;
+    }
+
+    static int problems(Double dmd, double dmdDim, double dmdOff, Double laser, double laserDim, boolean throttled,
                         int fan1, int fan2, int dutyMax, int cpu, int trip) {
         int m = 0;
         if (throttled) m |= THR;
         if (cpu > 0 && cpu >= cpuHot(trip)) m |= CPU;
-        if (dmd != null && !Double.isNaN(dmdOff) && dmd >= dmdOff - 3) m |= DMD;
-        if (laser != null && !Double.isNaN(laserDim) && laser >= laserDim - 1.5) m |= LASER;
+        m |= dmdMask(dmd, dmdDim, dmdOff);
+        if (laser != null && validLim(laserDim) && laser >= laserDim - 1.5) m |= LASER;
         // вентиляторы в фоне не проверяем (с 1.4.1): обороты в фоне не читаются, чтобы не сбивать проверку
         // вентиляторов прошивки (ошибка 4001); остановку вентилятора прошивка ловит сама
         return m;
@@ -112,9 +125,11 @@ public class WatchService extends Service implements Monitor.Listener {
         int duty = -1;
         JSONArray a = th.optJSONArray("fan_duty");
         if (a != null) for (int i = 0; i < a.length(); i++) duty = Math.max(duty, a.optInt(i));
-        Double dmd = th.isNull("dmd") ? null : th.optDouble("dmd");
-        Double las = th.isNull("laser_max") ? null : th.optDouble("laser_max");
-        int m = problems(dmd, lim.optDouble("dmd_shutdown", Double.NaN), las, lim.optDouble("laser_derate", Double.NaN),
+        boolean freshTh = th.optBoolean("fresh", true);
+        Double dmd = !freshTh || th.isNull("dmd") ? null : th.optDouble("dmd");
+        Double las = !freshTh || th.isNull("laser_max") ? null : th.optDouble("laser_max");
+        int m = problems(dmd, lim.optDouble("dmd_derate", Double.NaN), lim.optDouble("dmd_shutdown", Double.NaN),
+                las, lim.optDouble("laser_derate", Double.NaN),
                 d.optBoolean("throttled", false), d.optInt("fan1", -1), d.optInt("fan2", -1), duty,
                 d.optInt("temp", -1), d.optInt("trip_passive0", 123));
         // что пользователь выключил в «Предупреждениях», не показываем
@@ -122,11 +137,14 @@ public class WatchService extends Service implements Monitor.Listener {
         for (int i = 0; i < KEYS.length; i++) if (!p.getBoolean(KEYS[i], true)) m &= ~BITS[i];
         // предупреждения выключены совсем (служба работает только ради цели вентиляторов)
         if (!p.getBoolean("watch", true)) m = 0;
-        // проблема должна держаться 2 опроса подряд (~10 с), чтобы не реагировать на одиночный всплеск
+        // сбрасываем показанные флаги тех стадий DMD, которые уже ушли, чтобы при повторном нагреве снова предупредить
+        shownMask &= (m | ~DMD_ALL);
+        // проблема должна держаться 2 опроса подряд (~10 с), а переход на жесткий порог DMD (снижение яркости / отключение) показываем сразу
         pendingCount = m != 0 && m == pending ? pendingCount + 1 : (m != 0 ? 1 : 0);
         pending = m;
         if (m == 0) { shownMask = 0; return; }
-        if (pendingCount < 2 || appVisible || OverlayService.running) return;
+        boolean urgentDmd = ((m & ~shownMask) & (DMD_DIM | DMD_OFF)) != 0;
+        if ((pendingCount < 2 && !urgentDmd) || appVisible || OverlayService.running) return;
         long now = System.currentTimeMillis();
         boolean fresh = (m & ~shownMask) != 0;  // появилась новая проблема
         if (!fresh && now - shownAt < REPEAT_MS) return;
@@ -147,9 +165,25 @@ public class WatchService extends Service implements Monitor.Listener {
                     : (las >= dim ? String.format(Locale.US, "Lasers %.1f °C — firmware is dimming (limit %s °C)", las, num(dim))
                                   : String.format(Locale.US, "Lasers %.1f °C — close to dimming (limit %s °C)", las, num(dim))));
         }
-        if ((m & DMD) != 0)
-            sb.append('\n').append(String.format(Locale.US, ru ? "DMD %.1f °C — близко к отключению проектора (порог %s °C)"
-                    : "DMD %.1f °C — close to projector shutdown (limit %s °C)", dmd, num(lim.optDouble("dmd_shutdown"))));
+        if ((m & DMD_ALL) != 0) {
+            double off = lim.optDouble("dmd_shutdown", Double.NaN), dim = lim.optDouble("dmd_derate", Double.NaN);
+            boolean hasDim = validLim(dim) && (!validLim(off) || dim < off);
+            String dmdTxt;
+            if ((m & DMD_OFF) != 0) {
+                dmdTxt = String.format(Locale.US, ru ? "DMD %.1f °C — достигнут порог отключения проектора (%s °C)"
+                        : "DMD %.1f °C — projector shutdown threshold reached (%s °C)", dmd, num(off));
+            } else if ((m & DMD_DIM) != 0) {
+                dmdTxt = String.format(Locale.US, ru ? "DMD %.1f °C — прошивка снижает яркость (порог %s °C)"
+                        : "DMD %.1f °C — firmware is dimming (limit %s °C)", dmd, num(dim));
+            } else if (hasDim) {
+                dmdTxt = String.format(Locale.US, ru ? "DMD %.1f °C — близко к снижению яркости (порог %s °C)"
+                        : "DMD %.1f °C — close to dimming (limit %s °C)", dmd, num(dim));
+            } else {
+                dmdTxt = String.format(Locale.US, ru ? "DMD %.1f °C — близко к отключению проектора (порог %s °C)"
+                        : "DMD %.1f °C — close to projector shutdown (limit %s °C)", dmd, num(off));
+            }
+            sb.append('\n').append(dmdTxt);
+        }
         if ((m & FAN) != 0)
             sb.append('\n').append(ru ? "Вентилятор не крутится при поданной мощности — проверьте охлаждение"
                     : "A fan is not spinning while powered — check the cooling");

@@ -187,7 +187,9 @@ public class OverlayService extends Service implements Monitor.Listener {
         SpannableStringBuilder l1 = new SpannableStringBuilder();
         if (it.contains("dmd")) {
             add(l1, "DMD ", grey);
-            add(l1, dmd == null ? "—" : String.format(Locale.US, "%.1f°", dmd), colorFor(dmd, lim.optDouble("dmd_shutdown", Double.NaN)));
+            double dOff = lim.optDouble("dmd_shutdown", Double.NaN), dDim = lim.optDouble("dmd_derate", Double.NaN);
+            double dLim = !Double.isNaN(dDim) && dDim > 0 && (Double.isNaN(dOff) || dDim < dOff) ? dDim : dOff;
+            add(l1, dmd == null ? "—" : String.format(Locale.US, "%.1f°", dmd), colorFor(dmd, dLim));
         }
         if (it.contains("las")) {
             add(l1, (l1.length() > 0 ? "  " : "") + (ru ? "Лазер " : "Laser "), grey);

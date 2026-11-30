@@ -52,7 +52,7 @@ public final class Monitor {
     /** Модели, где цель проверена по прошивке: N5 Pro / N5 (K981, K983), N5S Ultra Max / IRIS Ultra Max (KD11), N5S Ultra / IRIS Ultra (KD21),
      *  серия N3 (K930, K931, K940, K941: CN-коды из одного пакета обновления K931CN/K941CN, глобальная N3 Ultimate K931AO).
      *  На китайской N3 Ultra запись проверена владельцем. */
-    private static final String[] FAN_CTL_MODELS = {"K981", "K983", "KD11", "KD21", "K930", "K931", "K940", "K941"};
+    private static final String[] FAN_CTL_MODELS = {"K981", "K983", "K985", "KD11", "KD12", "KD21", "KD23", "K930", "K931", "K940", "K941"};
     /** С какой ступени меню яркости действует вторая цель («яркая»): 1–6 — первая, 7–10 и фиксированные яркие режимы — вторая. */
     static final int FAN_MID_LEVEL = 4, FAN_HI_LEVEL = 7, FAN_TOP_LEVEL = 9;
     static final int MODE_WHITE = 22;
@@ -498,7 +498,7 @@ public final class Monitor {
 
     /** Коды, у которых название известно точно: N5 — проверено на проекторах, остальные — Google Play / FCC. */
     private static final String[][] NAMES = {
-            {"K981CN", "JMGO N5 Pro / N5S Pro"}, {"K983CN", "JMGO N5S Pro Max"}, {"K931CN", "JMGO N5 Ultra Max"}, {"KD11CN", "JMGO N5S Ultra Max"}, {"KD11AX", "JMGO IRIS Ultra Max"},
+            {"K981CN", "JMGO N5 Pro / N5S Pro"}, {"K983CN", "JMGO N5S Pro Max"}, {"K931CN", "JMGO N5 Ultra Max"}, {"KD11CN", "JMGO N5S Ultra Max"}, {"KD21CN", "JMGO N5S Ultra"}, {"KD11AX", "JMGO IRIS Ultra Max"},
             {"K931AO", "JMGO N3 Ultimate"}, {"S70A", "JMGO N1"}, {"H80A", "JMGO N1 Pro"},
             {"K92A", "JMGO N1S Infinity"}, {"K93A", "JMGO N1S Pro"}, {"K610AO", "JMGO N1S SE"},
             {"T91A", "JMGO O2S Ultra"}, {"m7642_JmGO_H79P", "JMGO O1"}, {"m7642_JmGO_T72A", "JMGO O1 Pro"}};
@@ -542,7 +542,10 @@ public final class Monitor {
                 for (double[] r : check) {
                     if (r.length < 2) continue;
                     int idx = (int) r[0];
-                    if (idx == 7) { l.put("dmd_shutdown", r[1]); hasDmd = true; }
+                    if (idx == 7) {
+                        if (r[1] > 0) { l.put("dmd_shutdown", r[1]); hasDmd = true; }
+                        if (r.length > 2 && r[2] > 0) l.put("dmd_derate", r[2]); else l.remove("dmd_derate");
+                    }
                     else if (idx == 10 || idx == 11 || idx == 12 || idx == 14) {
                         laserIdx.add(idx);
                         ls = ls == null ? r[1] : Math.min(ls, r[1]);
@@ -550,7 +553,7 @@ public final class Monitor {
                     }
                 }
                 // у модели нет такого датчика в самопроверке — порога нет (не подставляем значения N5 Pro)
-                if (!hasDmd) l.remove("dmd_shutdown");
+                if (!hasDmd) { l.remove("dmd_shutdown"); l.remove("dmd_derate"); }
                 if (ls != null) l.put("laser_shutdown", ls); else l.remove("laser_shutdown");
                 if (ld != null) l.put("laser_derate", ld); else l.remove("laser_derate");
                 for (double v : list(xml, "INTELLIGENT_FAN_CONTROL")) {
@@ -742,7 +745,11 @@ public final class Monitor {
         s.put("uptime", SystemClock.elapsedRealtime() / 1000);
 
         // температуры DMD и лазеров
-        JSONObject t = new JSONObject(getString(IDX_TEMPS));
+        JSONObject t = new JSONObject();
+        try {
+            String rawTemps = getString(IDX_TEMPS);
+            if (rawTemps != null && !rawTemps.trim().isEmpty()) t = new JSONObject(rawTemps);
+        } catch (Exception ignored) {}
         TreeMap<Integer, Double> lasers = new TreeMap<>();
         Double dmd = null;
         Iterator<String> keys = t.keys();
@@ -792,7 +799,17 @@ public final class Monitor {
         boolean byDlp = dmdByDlp(dlpv);
         // KD11CN: свой порог DMD_TEMPERATURE_CHECK_CONFIG; KD11AX: его нет, порог уже в строке {7, 71, -1}
         limOut.put("dmd_source", byDlp ? "dlp" : "ntc");
-        if (byDlp && dmdDlpCfg.length > 0 && dmdDlpCfg[0] > 0) limOut.put("dmd_shutdown", dmdDlpCfg[0]);
+        // Старая прошивка (<= 1.1.31.25): {shutdown, derate}, у KD11CN было "71, -1".
+        // Новая прошивка (1.1.52.6+): {7, shutdown, derate[, sleepShutdown]}, у KD11CN стало "7, 75, 73".
+        if (byDlp) {
+            if (dmdDlpCfg.length == 2) {
+                if (dmdDlpCfg[0] > 0) limOut.put("dmd_shutdown", dmdDlpCfg[0]);
+                if (dmdDlpCfg[1] > 0) limOut.put("dmd_derate", dmdDlpCfg[1]); else limOut.remove("dmd_derate");
+            } else if (dmdDlpCfg.length >= 3 && (int) dmdDlpCfg[0] == 7) {
+                if (dmdDlpCfg[1] > 0) limOut.put("dmd_shutdown", dmdDlpCfg[1]);
+                if (dmdDlpCfg[2] > 0) limOut.put("dmd_derate", dmdDlpCfg[2]); else limOut.remove("dmd_derate");
+            }
+        }
         s.put("limits", limOut);
         lim = limOut;
 

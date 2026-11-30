@@ -1,5 +1,4 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
 title JMGO dashboard
 
@@ -7,15 +6,15 @@ set "PY="
 where py >nul 2>nul && set "PY=py"
 if not defined PY where python >nul 2>nul && set "PY=python"
 if not defined PY (
-  echo Python ╨╜╨╡ ╨╜╨░╨╣╨┤╨╡╨╜. ╨г╤Б╤В╨░╨╜╨╛╨▓╨╕╤В╨╡ ╨╡╨│╨╛ ╤Б https://www.python.org/downloads/ ^(╨│╨░╨╗╨╛╤З╨║╨░ "Add python.exe to PATH"^).
+  echo Python не найден. Установите его с https://www.python.org/downloads/ ^(галочка "Add python.exe to PATH"^).
   pause
   exit /b 1
 )
 
-echo IP:╨┐╨╛╤А╤В ╨┐╤А╨╛╨╡╨║╤В╨╛╤А╨░ ╨╕╨╖ ╨╜╨░╤Б╤В╤А╨╛╨╡╨║ ╨▒╨╡╤Б╨┐╤А╨╛╨▓╨╛╨┤╨╜╨╛╨╣ ╨╛╤В╨╗╨░╨┤╨║╨╕, ╨╜╨░╨┐╤А╨╕╨╝╨╡╤А 192.168.1.16:37123
-echo ^(╨╝╨╛╨╢╨╜╨╛ ╨╛╤Б╤В╨░╨▓╨╕╤В╤М ╨┐╤Г╤Б╤В╤Л╨╝ ╨╕ ╨╜╨░╨╢╨░╤В╤М Enter - ╤Б╨║╤А╨╕╨┐╤В ╨┐╨╛╨┐╤А╨╛╨▒╤Г╨╡╤В ╨╜╨░╨╣╤В╨╕ ╨┐╤А╨╛╨╡╨║╤В╨╛╤А ╤Б╨░╨╝^)
+echo IP:порт проектора из настроек беспроводной отладки, например 192.168.1.16:37123
+echo ^(можно оставить пустым и нажать Enter - скрипт попробует найти проектор сам^)
 set "TARGET="
-set /p "TARGET=IP:╨┐╨╛╤А╤В: "
+set /p "TARGET=IP:port: "
 
 %PY% jmgo_dash.py %TARGET%
 pause

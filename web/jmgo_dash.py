@@ -70,7 +70,7 @@ def find_adb() -> str:
     return "adb"
 
 
-VERSION = "1.6.1"  # та же нумерация, что у APK JMGO Temp
+VERSION = "1.6.2"  # та же нумерация, что у APK JMGO Temp
 
 ADB = find_adb()
 TARGET = ""  # IP:порт из командной строки (необязательно)
@@ -105,7 +105,7 @@ THERMAL_FRESH_S = 40  # если дольше нет строк от hippo — �
 LASER_INDEX = {10: 0, 11: 1, 12: 2, 14: 3}
 # Коды, у которых название известно точно: N5 — проверено на проекторах, остальные — Google Play / FCC.
 MODEL_NAMES = {
-    "K981CN": "JMGO N5 Pro / N5S Pro", "K983CN": "JMGO N5S Pro Max", "K931CN": "JMGO N5 Ultra Max", "KD11CN": "JMGO N5S Ultra Max", "KD11AX": "JMGO IRIS Ultra Max",
+    "K981CN": "JMGO N5 Pro / N5S Pro", "K983CN": "JMGO N5S Pro Max", "K931CN": "JMGO N5 Ultra Max", "KD11CN": "JMGO N5S Ultra Max", "KD21CN": "JMGO N5S Ultra", "KD11AX": "JMGO IRIS Ultra Max",
     "K931AO": "JMGO N3 Ultimate", "S70A": "JMGO N1", "H80A": "JMGO N1 Pro",
     "K92A": "JMGO N1S Infinity", "K93A": "JMGO N1S Pro", "K610AO": "JMGO N1S SE",
     "T91A": "JMGO O2S Ultra", "m7642_JmGO_H79P": "JMGO O1", "m7642_JmGO_T72A": "JMGO O1 Pro",
@@ -350,8 +350,13 @@ def parse_hippo_config(xml: str, file_name: str) -> dict:
         derate = row[2] if len(row) > 2 and row[2] > 0 else None
         sensors.append({"index": idx, "shutdown": shutdown, "derate": derate})
         if idx == DMD_INDEX:
-            limits["dmd_shutdown"] = shutdown
-            has_dmd = True
+            if shutdown > 0:
+                limits["dmd_shutdown"] = shutdown
+                has_dmd = True
+            if derate:
+                limits["dmd_derate"] = derate
+            else:
+                limits.pop("dmd_derate", None)
         elif idx in LASER_INDEX:
             laser_idx.add(idx)
             laser_shut.append(shutdown)
@@ -360,6 +365,7 @@ def parse_hippo_config(xml: str, file_name: str) -> dict:
     # нет датчика в самопроверке модели — нет и порога (не подставляем значения N5 Pro)
     if not has_dmd:
         limits.pop("dmd_shutdown", None)
+        limits.pop("dmd_derate", None)
     if laser_shut:
         limits["laser_shutdown"] = min(laser_shut)
     else:
@@ -999,10 +1005,22 @@ def enrich(snapshot: dict, limits: dict) -> None:
     if by_dlp:
         # KD11CN: свой порог DMD_TEMPERATURE_CHECK_CONFIG; KD11AX: его нет, порог уже в строке {7, 71, -1}
         public_limits["dmd_source"] = "dlp"
-    if by_dlp and cfg and cfg[0] > 0:
-        public_limits["dmd_shutdown"] = cfg[0]
-        if len(cfg) > 1 and cfg[1] > 0:
-            public_limits["dmd_derate"] = cfg[1]
+    # Старая прошивка (<= 1.1.31.25): [shutdown, derate]; новая (1.1.52.6+): [7, shutdown, derate[, sleep_shutdown]]
+    if by_dlp and cfg:
+        if len(cfg) == 2:
+            if cfg[0] > 0:
+                public_limits["dmd_shutdown"] = cfg[0]
+            if cfg[1] > 0:
+                public_limits["dmd_derate"] = cfg[1]
+            else:
+                public_limits.pop("dmd_derate", None)
+        elif len(cfg) >= 3 and int(cfg[0]) == DMD_INDEX:
+            if cfg[1] > 0:
+                public_limits["dmd_shutdown"] = cfg[1]
+            if cfg[2] > 0:
+                public_limits["dmd_derate"] = cfg[2]
+            else:
+                public_limits.pop("dmd_derate", None)
     snapshot["limits"] = public_limits
 
     cur = parse_dlp_current(snapshot.get("dlp_brightness", ""))
@@ -1138,7 +1156,8 @@ def poll() -> None:
         time.sleep(2)
 
 
-HTML = r'''<!doctype html>
+HTML = r'''
+<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
@@ -1352,7 +1371,7 @@ upCheck:'Проверить',upNewT:v=>`Что нового в ${v}`,upMore:n=>`
  load:'загрузка',mhz:'МГц',hz:'Гц',gb:'ГБ',
  cpuThrAt:t=>`сброс частоты с ${t}&nbsp;°C`,
  thrNow:(since,f)=>`⚠ троттлинг с ${since}: потолок ${f} МГц`,
- toOff:(m,l)=>`DMD: до отключения ${m} °C<br>порог отключения ${l} °C`,lensT:'Объектив, °C',toDim:(m,l)=>`до снижения яркости ${m} °C (порог ${l})`,
+ toOff:(m,l)=>`DMD: до отключения ${m} °C<br>порог отключения ${l} °C`,toDmd2:(md,ld,lo)=>`до снижения яркости ${md} °C (с ${ld})<br>порог отключения ${lo} °C`,dmdAtDim:(ld,mo,lo)=>`⚠ снижение яркости (с ${ld} °C)<br>до отключения ${mo} °C (порог ${lo})`,dmdAtOff:lo=>`⚠ достигнут порог отключения ${lo} °C`,lensT:'Объектив, °C',toDim:(m,l)=>`до снижения яркости ${m} °C (порог ${l})`,
  stale:s=>`нет свежих данных (${s} с)`,waiting:'жду данные…',module:'модуль',
  fanN:n=>`вент. ${n}`,fanSub:(p,t)=>`работают на ${p}&nbsp;% мощности${t!=null?`<br>автоматика держит лазеры около ${t}&nbsp;°C`:''}`,fanNo:'мощность — нет данных',
  brMax:'Макс.',iris:'диафрагма',current:'ток лазеров',curNo:'ток лазеров недоступен',alNow:n=>`AL 2.0: сейчас ≈${n}/10 по току`,alOn:'AL 2.0 включен',
@@ -1367,7 +1386,7 @@ upCheck:'Проверить',upNewT:v=>`Что нового в ${v}`,upMore:n=>`
  modes:{14:'авто (по камере)',15:'Overlap',16:'производительность',20:'автотрапеция',21:'супер-контраст',22:'белый экран: ток повышен',23:'производительность · белый экран'},
  ch1:'Матрица и лазеры',ch1s:'· час · пунктир — пороги',ch2:'Процессор и вентиляторы',ch2s:'· об/мин справа · красное — троттлинг',
  collecting:'Собираю историю…',noTemp:'Нет данных о температуре',
- lOff:v=>`лазеры: откл. ${v}°`,lDim:v=>`лазеры: −яркость ${v}°`,dOff:v=>`DMD: откл. ${v}°`,fTgt:v=>`цель вент. ${v}°`,
+ lOff:v=>`лазеры: откл. ${v}°`,lDim:v=>`лазеры: −яркость ${v}°`,dOff:v=>`DMD: откл. ${v}°`,dDim:v=>`DMD: −яркость ${v}°`,dPair:(d,o)=>`DMD: −ярк. / откл. ${d}° / ${o}°`,fTgt:v=>`цель вент. ${v}°`,
  laserModule:n=>`лазерный модуль ${n}`,cpuC:'процессор, °C',loadP:'загрузка, %',freqP:'частота, % от макс.',
  freqT:'Частота процессора',freqHint:(mx,ld)=>`макс. ${mx} МГц${ld!=null?` · загрузка ${ld}%`:''}`,freqFixed:'падает только при перегреве',thrCap:f=>`⚠ троттлинг, потолок ${f} МГц`,
  memT:'Память',memHint:(u,t)=>`${u} из ${t} МБ`,usedP:'% занято',stHint:(u,t)=>`${u} из ${t} ГБ`,outT:'Вывод изображения',hdmi:'HDMI-сигнал',
@@ -1385,7 +1404,7 @@ upCheck:'Проверить',upNewT:v=>`Что нового в ${v}`,upMore:n=>`
  tgtAuto:'дефолт',popDiag:'⚠ Окно не показалось. Пришлите, пожалуйста, фото этой строки:',tgtFail:'Не удалось:',
  wnItems:[['all','Все предупреждения',''],
   ['w_las','Лазеры','за 1,5 °C до снижения яркости'],
-  ['w_dmd','Матрица DMD','за 3 °C до отключения'],
+  ['w_dmd','Матрица DMD','за 3 °C до порога'],
   ['w_cpu','Процессор — перегрев','от 100 °C'],
   ['w_thr','Процессор — троттлинг','прошивка снизила частоту']],
  wnOn:'вкл',wnOff:'выкл',wnPart:'частично',
@@ -1393,7 +1412,7 @@ nFw:c=>`Пороги — из прошивки этого проектора${c?
  nDlp:'DMD меряет датчик в самой матрице (через DLP), поэтому порог выше.',nNtc:'Датчик DMD стоит рядом с матрицей, зеркала горячее.',
  nPhoto:'Для контроля охлаждения сравнивайте снимок этого экрана после 30–60 мин фильма раз в несколько месяцев: +5 °C или заметно выше обороты — пора обслуживать.',
  aStop:(n,p)=>`Вентилятор ${n}: 0 об/мин${p!=null?` при мощности ${p} %`:''} — похоже, не крутится.`,
- aDmd:(v,l)=>`DMD близко к порогу отключения: ${v} из ${l} °C.`,aLas:(v,l)=>`Лазеры близко к порогу снижения яркости: ${v} из ${l} °C.`,
+ aDmd:(v,l)=>`DMD близко к порогу отключения: ${v} из ${l} °C.`,aDmdDim:(v,l)=>`DMD близко к порогу снижения яркости: ${v} из ${l} °C.`,aDmdAtDim:(v,l)=>`DMD ${v} °C: прошивка снижает яркость (порог ${l} °C).`,aDmdAtOff:(v,l)=>`DMD ${v} °C: достигнут порог отключения (${l} °C).`,aLas:(v,l)=>`Лазеры близко к порогу снижения яркости: ${v} из ${l} °C.`,
  aFans:(a,b)=>`Вентиляторы крутятся заметно по-разному (${a} и ${b} об/мин).`,aNoTh:'Пока нет данных о температуре DMD/лазеров — подождите 10–20 с.',
  aThr:(t,f)=>`Процессор троттлит с ${t}: частота ограничена до ${f} МГц.`
 },
@@ -1415,7 +1434,7 @@ upCheck:'Check',upNewT:v=>`What's new in ${v}`,upMore:n=>`… and ${n} more — 
  load:'load',mhz:'MHz',hz:'Hz',gb:'GB',
  cpuThrAt:t=>`throttles from ${t}&nbsp;°C`,
  thrNow:(since,f)=>`⚠ throttling since ${since}: capped at ${f} MHz`,
- toOff:(m,l)=>`DMD: ${m} °C to shutdown<br>shutdown limit ${l} °C`,lensT:'Lens, °C',toDim:(m,l)=>`${m} °C to dimming (limit ${l})`,
+ toOff:(m,l)=>`DMD: ${m} °C to shutdown<br>shutdown limit ${l} °C`,toDmd2:(md,ld,lo)=>`${md} °C to dimming (at ${ld})<br>shutdown limit ${lo} °C`,dmdAtDim:(ld,mo,lo)=>`⚠ dimming active (from ${ld} °C)<br>${mo} °C to shutdown (limit ${lo})`,dmdAtOff:lo=>`⚠ shutdown limit ${lo} °C reached`,lensT:'Lens, °C',toDim:(m,l)=>`${m} °C to dimming (limit ${l})`,
  stale:s=>`no fresh data (${s} s)`,waiting:'waiting for data…',module:'module',
  fanN:n=>`fan ${n}`,fanSub:(p,t)=>`running at ${p}% power${t!=null?`<br>auto control keeps lasers near ${t}&nbsp;°C`:''}`,fanNo:'power — no data',
  brMax:'Max',iris:'aperture',current:'laser current',curNo:'laser current unavailable',alNow:n=>`AL 2.0: now ≈${n}/10 by current`,alOn:'AL 2.0 on',
@@ -1430,7 +1449,7 @@ upCheck:'Check',upNewT:v=>`What's new in ${v}`,upMore:n=>`… and ${n} more — 
  modes:{14:'auto (camera)',15:'Overlap',16:'performance',20:'auto keystone',21:'super contrast',22:'white screen: boosted current',23:'performance · white screen'},
  ch1:'DMD and lasers',ch1s:'· hour · dashed = limits',ch2:'CPU and fans',ch2s:'· rpm on the right · red = throttling',
  collecting:'Collecting history…',noTemp:'No temperature data',
- lOff:v=>`lasers: off ${v}°`,lDim:v=>`lasers: dim ${v}°`,dOff:v=>`DMD: off ${v}°`,fTgt:v=>`fan target ${v}°`,
+ lOff:v=>`lasers: off ${v}°`,lDim:v=>`lasers: dim ${v}°`,dOff:v=>`DMD: off ${v}°`,dDim:v=>`DMD: dim ${v}°`,dPair:(d,o)=>`DMD: dim / off ${d}° / ${o}°`,fTgt:v=>`fan target ${v}°`,
  laserModule:n=>`laser module ${n}`,cpuC:'CPU, °C',loadP:'load, %',freqP:'frequency, % of max',
  freqT:'CPU frequency',freqHint:(mx,ld)=>`max ${mx} MHz${ld!=null?` · load ${ld}%`:''}`,freqFixed:'drops only when overheating',thrCap:f=>`⚠ throttling, capped at ${f} MHz`,
  memT:'Memory',memHint:(u,t)=>`${u} of ${t} MB`,usedP:'% used',stHint:(u,t)=>`${u} of ${t} GB`,outT:'Video output',hdmi:'HDMI signal',
@@ -1448,7 +1467,7 @@ upCheck:'Check',upNewT:v=>`What's new in ${v}`,upMore:n=>`… and ${n} more — 
  tgtAuto:'default',popDiag:'⚠ The window did not appear. Please send a photo of this line:',tgtFail:'Failed:',
  wnItems:[['all','All warnings',''],
   ['w_las','Lasers','1.5 °C before dimming'],
-  ['w_dmd','DMD chip','3 °C before shutdown'],
+  ['w_dmd','DMD chip','3 °C before limit'],
   ['w_cpu','CPU overheating','from 100 °C'],
   ['w_thr','CPU throttling','firmware lowered the frequency']],
  wnOn:'on',wnOff:'off',wnPart:'partly',
@@ -1456,7 +1475,7 @@ nFw:c=>`Limits are read from this projector's firmware${c?` (${c})`:''}.`,noLim:
  nDlp:'DMD is measured inside the chip (via DLP), hence the higher limit.',nNtc:'The DMD sensor sits next to the chip; the mirrors run hotter.',
  nPhoto:'To track cooling, compare a photo of this screen after 30–60 min of a movie every few months: +5 °C or clearly higher fan speeds means it\'s time for servicing.',
  aStop:(n,p)=>`Fan ${n}: 0 rpm${p!=null?` at ${p}% power`:''} — it seems to be stopped.`,
- aDmd:(v,l)=>`DMD is close to the shutdown limit: ${v} of ${l} °C.`,aLas:(v,l)=>`Lasers are close to the dimming limit: ${v} of ${l} °C.`,
+ aDmd:(v,l)=>`DMD is close to the shutdown limit: ${v} of ${l} °C.`,aDmdDim:(v,l)=>`DMD is close to the dimming limit: ${v} of ${l} °C.`,aDmdAtDim:(v,l)=>`DMD ${v} °C: firmware is dimming (limit ${l} °C).`,aDmdAtOff:(v,l)=>`DMD ${v} °C: shutdown limit reached (${l} °C).`,aLas:(v,l)=>`Lasers are close to the dimming limit: ${v} of ${l} °C.`,
  aFans:(a,b)=>`Fans run at noticeably different speeds (${a} and ${b} rpm).`,aNoTh:'No DMD/laser temperature yet — wait 10–20 s.',
  aThr:(t,f)=>`CPU throttling since ${t}: frequency capped at ${f} MHz.`
 }};
@@ -1593,7 +1612,8 @@ function drawThermal(points,lim){
   const hasData=points.some(p=>p.dmd!=null||(p.l&&p.l.length));
   if(points.length<2||!hasData){x.fillStyle='#a3aab6';x.fillText(points.length<2?T('collecting'):T('noTemp'),18*dpr,38*dpr);return}
   let vals=[];points.forEach(p=>{if(p.dmd!=null)vals.push(p.dmd);(p.l||[]).forEach(v=>vals.push(v))});
-  const top=Math.max(lim.laser_shutdown||57,lim.dmd_shutdown||55,...vals)+3,bot=Math.max(0,Math.floor((Math.min(...vals)-5)/5)*5);
+  const dLims=[lim.dmd_derate,lim.dmd_shutdown].filter(v=>v!=null&&v>0);
+  const top=Math.max(lim.laser_shutdown||57,...(dLims.length?dLims:[55]),...vals)+3,bot=Math.max(0,Math.floor((Math.min(...vals)-5)/5)*5);
   const pair=lim.laser_shutdown!=null&&lim.laser_derate!=null&&Math.abs(lim.laser_shutdown-lim.laser_derate)<=1.5;
   const L=Math.ceil(x.measureText(String(Math.floor(top/10)*10)).width)+12*dpr,R=12*dpr;
   const T0=12*dpr,B=20*dpr,pw=W-L-R,ph=H-T0-B;
@@ -1605,7 +1625,9 @@ function drawThermal(points,lim){
   const ref=(v,color,label)=>{if(v==null)return;const y=Y(v);x.save();x.setLineDash([6*dpr,5*dpr]);x.strokeStyle=color;x.lineWidth=1.5*dpr;x.beginPath();x.moveTo(L,y);x.lineTo(W-R,y);x.stroke();x.restore();if(label)lbl.push({y,color,label})};
   if(pair){const ll=T('lasersLim');ref(lim.laser_derate,'#f16b68',ll[0]+' '+ll[1](lim.laser_derate,lim.laser_shutdown))}
   else{ref(lim.laser_shutdown,'#f16b68',T('lOff',lim.laser_shutdown));ref(lim.laser_derate,'#f16b68',T('lDim',lim.laser_derate))}
-  ref(lim.dmd_shutdown,'#f2bd55',T('dOff',lim.dmd_shutdown));
+  const dPair=lim.dmd_shutdown>0&&lim.dmd_derate>0&&Math.abs(lim.dmd_shutdown-lim.dmd_derate)<=2.5;
+  if(dPair){ref(lim.dmd_derate,'#f2bd55','');ref(lim.dmd_shutdown,'#f2bd55',T('dPair',lim.dmd_derate,lim.dmd_shutdown))}
+  else{if(lim.dmd_derate>0)ref(lim.dmd_derate,'#f2bd55',T('dDim',lim.dmd_derate));if(lim.dmd_shutdown>0)ref(lim.dmd_shutdown,'#f2bd55',T('dOff',lim.dmd_shutdown))}
   const line=(get,color,w)=>{x.beginPath();let s=false;points.forEach((p,i)=>{const v=get(p);if(v==null){s=false;return}const px=L+i/(points.length-1)*pw,py=Y(v);if(!s){x.moveTo(px,py);s=true}else x.lineTo(px,py)});x.strokeStyle=color;x.lineWidth=w*dpr;x.stroke()};
   const n=Math.max(0,...points.map(p=>(p.l||[]).length));
   for(let i=0;i<n;i++)line(p=>(p.l||[])[i],LCOL[i],1.8);
@@ -1632,9 +1654,12 @@ function render(r){
   const t=d.temp,thr=d.trip_passive0||123;set('temp',t==null?'—':esc(t));$('temp').className='big '+(t>=100?'hot':t>=90?'warn':'');
   const hasLoad=d.cpu_usage!=null&&d.cpu_usage>=0;set('load',hasLoad?`${d.cpu_usage}<span class="unit">%</span>`:'');$('load').style.display=$('loadSep').style.display=hasLoad?'':'none';
   set('cpuSub',`${esc(d.chip||'')}<br>${d.throttled?`<span class="thr">${T('thrNow',d.throttle_since?hm(d.throttle_since):'—',d.freq_cap)}</span>`:T('cpuThrAt',thr)}`);
-  const dm=th.dmd,dmM=dm!=null&&lim.dmd_shutdown?lim.dmd_shutdown-dm:null;
+  const dm=th.fresh===false?null:th.dmd,dOff=lim.dmd_shutdown>0?lim.dmd_shutdown:null,dDim=lim.dmd_derate>0&&(!dOff||lim.dmd_derate<dOff)?lim.dmd_derate:null;
+  const dFirst=dDim||dOff,dmM=dm!=null&&dFirst?dFirst-dm:null;
   set('dmd',dm==null?'—':fmt(dm));$('dmd').className='big '+margCls(dmM);
-  set('dmdSub',dm==null?(lim.from_firmware&&!lim.dmd_shutdown&&th.fresh?T('noDmd'):th.age!=null?T('stale',th.age):T('waiting')):lim.dmd_shutdown?T('toOff',fmt(dmM),lim.dmd_shutdown):T('noLim'));
+  set('dmdSub',dm==null?(lim.from_firmware&&!dFirst&&th.fresh?T('noDmd'):th.age!=null?T('stale',th.age):T('waiting')):
+    dOff&&dm>=dOff?T('dmdAtOff',dOff):dDim&&dOff?(dm>=dDim?T('dmdAtDim',dDim,fmt(dOff-dm),dOff):T('toDmd2',fmt(dDim-dm),dDim,dOff)):
+    dDim?(dm>=dDim?T('dmdAtOff',dDim):T('toDim',fmt(dDim-dm),dDim)):dOff?T('toOff',fmt(dOff-dm),dOff):T('noLim'));
   set('lensVal',th.lens!=null?fmt(th.lens):'—');$('lensVal').parentNode.classList.toggle('has-lens',th.lens!=null);
   const lm=th.laser_max,lM=lm!=null&&lim.laser_derate?lim.laser_derate-lm:null;
   set('laserMax',lm==null?'—':fmt(lm));$('laserMax').className='big '+margCls(lM);
@@ -1674,7 +1699,7 @@ function render(r){
   const zones=d.extra_zones||[],gpu=zones.find(z=>/gpu/i.test(z.name)),apu=zones.find(z=>/apu|npu/i.test(z.name));
   set('gpuTemp',gpu?`${gpu.temp} °C`:'—');set('apuTemp',apu?`${apu.temp} °C`:'—');$('extraZoneCard').classList.toggle('visible',Boolean(gpu||apu));
   const al=[];
-  if(dmM!=null&&dmM<=6)al.push(T('aDmd',fmt(dm),lim.dmd_shutdown));
+  if(dm!=null){if(dOff&&dm>=dOff)al.push(T('aDmdAtOff',fmt(dm),dOff));else if(dDim&&dm>=dDim)al.push(T('aDmdAtDim',fmt(dm),dDim));else if(dDim&&dDim-dm<=6)al.push(T('aDmdDim',fmt(dm),dDim));else if(dOff&&!dDim&&dOff-dm<=6)al.push(T('aDmd',fmt(dm),dOff))}
   if(lM!=null&&lM<=6)al.push(T('aLas',fmt(lm),lim.laser_derate));
   if(d.throttled)al.push(T('aThr',d.throttle_since?hm(d.throttle_since):'—',d.freq_cap));
   // вентилятор стоит: 0 об/мин при поданной мощности > 30 % (одиночные сбойные нули отфильтрованы еще при опросе)
@@ -1702,7 +1727,8 @@ function ovToggle(){try{Android.toggleOverlay()}catch(e){}setTimeout(updOverlayB
 function ovPreview(){const d=last&&last.latest||{},th=d.thermal||{},lim=d.limits||{},it=new Set(OVP.items.split(',')),ru=LANG==='ru';
  const g=t=>`<span class="g">${t}</span>`,c=(v,l)=>v==null||!l?'':l-v<=2?'h':l-v<=6?'w':'ok',n=v=>v==null?'—':v.toFixed(1)+'°';
  const L1=[],L2=[],L3=[];
- if(it.has('dmd'))L1.push(g('DMD ')+`<span class="${c(th.dmd,lim.dmd_shutdown)}">${n(th.dmd)}</span>`);
+ const dLimP=lim.dmd_derate>0&&(!lim.dmd_shutdown||lim.dmd_derate<lim.dmd_shutdown)?lim.dmd_derate:lim.dmd_shutdown;
+ if(it.has('dmd'))L1.push(g('DMD ')+`<span class="${c(th.dmd,dLimP)}">${n(th.dmd)}</span>`);
  if(it.has('las'))L1.push(g(ru?'Лазер ':'Laser ')+`<span class="${c(th.laser_max,lim.laser_derate)}">${n(th.laser_max)}</span>`);
  const cp=[];if(it.has('cpu')&&d.temp!=null)cp.push(`<span class="${d.temp>=100?'h':d.temp>=90?'w':'ok'}">${d.temp}°</span>`);
  if(it.has('load')&&d.cpu_usage>=0)cp.push(String(d.cpu_usage).padStart(2)+'%');if(it.has('freq')&&d.freq)cp.push(d.freq+g(ru?' МГц':' MHz'));if(cp.length)L1.push(g('CPU ')+cp.join(' '));
