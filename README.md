@@ -1,7 +1,11 @@
+<img align="left" width="96" height="96" src="app/res/drawable/icon.png" alt="JMGO Temp">
+
 # JMGO Temp
 
 Temperature monitor for JMGO laser projectors (N5 / N5S / IRIS / N3 series).
 Мониторинг температур лазерных проекторов JMGO — [по-русски ниже](#по-русски).
+
+<br clear="left">
 
 **Download:** [latest release](../../releases/latest) — `JMGO-Temp-<version>.apk` for the projector and
 `JMGO-Temp-web-<version>.zip` for a computer.
