@@ -104,7 +104,7 @@ public class OverlayService extends Service implements Monitor.Listener {
     private int minW, minH;
     private WindowManager.LayoutParams lp;
 
-    static final String DEF_ITEMS = "dmd,las,cpu,fan,br,hdmi";
+    static final String DEF_ITEMS = "dmd,las,cpu,fan,br,cur,hdmi";
 
     private android.content.SharedPreferences prefs() { return getSharedPreferences("overlay", MODE_PRIVATE); }
 
@@ -115,7 +115,8 @@ public class OverlayService extends Service implements Monitor.Listener {
         int p = Math.round(dp(8) * sp / 15f), ph = Math.round(dp(12) * sp / 15f);
         view.setPadding(ph, p, ph, p);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor((Math.round(bgPct * 2.55f) << 24) | 0x101216);
+        // подложка — чистый чёрный, прозрачность ровно по цифрам: 100 % = полностью чёрная, 50 % = половина чёрного
+        bg.setColor(Math.round(bgPct * 2.55f) << 24);
         bg.setCornerRadius(dp(10));
         view.setBackground(bg);
         // без фона текст читается поверх светлой картинки только с тенью
@@ -128,7 +129,11 @@ public class OverlayService extends Service implements Monitor.Listener {
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                // FLAG_NOT_TOUCHABLE убран: с ним AOSP принудительно ставит alpha окна 0.8
+                // (DisplayPolicy.adjustWindowParamsLw, maximum_obscuring_opacity_for_touch),
+                // и подложка не может быть чёрной при 100 %. Касания внутри рамки теперь
+                // попадают в окно; вне рамки уходят приложению под ним (FLAG_NOT_TOUCH_MODAL).
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         String c = getSharedPreferences("overlay", MODE_PRIVATE).getString("corner", "tr");
@@ -228,7 +233,23 @@ public class OverlayService extends Service implements Monitor.Listener {
             if (d.has("aperture")) {
                 double a = d.optDouble("aperture");
                 add(l2, "  F" + (a == Math.floor(a) ? String.valueOf((int) a) : String.format(Locale.US, "%.1f", a)), Color.WHITE);
+                if (d.has("aperture_live")) {
+                    double lv = d.optDouble("aperture_live");
+                    add(l2, " ≈F" + (lv == Math.floor(lv) ? String.valueOf((int) lv) : String.format(Locale.US, "%.1f", lv)), 0xFF72AAFF);
+                } else if (d.optBoolean("aperture_dyn", false)) {
+                    add(l2, ru ? " (дин.)" : " (dyn.)", grey);
+                }
             }
+        }
+        // ток лазеров (тот, что идет на яркость): проценты от максимума по R/G/B, как в полном окне
+        if (it.contains("cur")) {
+            JSONArray pc = d.optJSONArray("laser_current_pct");
+            add(l2, (l2.length() > 0 ? "  " : "") + (ru ? "Ток " : "Cur "), grey);
+            if (pc != null && pc.length() >= 3) {
+                add(l2, "R" + pc.optInt(0) + "%", 0xFFFF6B6B);
+                add(l2, " G" + pc.optInt(1) + "%", 0xFF5EE08A);
+                add(l2, " B" + pc.optInt(2) + "%", 0xFF6FA8FF);
+            } else add(l2, "—", grey);
         }
         // строка 3: входной сигнал
         SpannableStringBuilder l3 = new SpannableStringBuilder();

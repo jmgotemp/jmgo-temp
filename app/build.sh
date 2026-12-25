@@ -15,6 +15,6 @@ cp build/base.apk build/unsigned.apk
 (cd build/dex && zip -q -j ../unsigned.apk classes.dex)
 "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
 KS="release.jks"
-"$BT/apksigner" sign --ks "$KS" --ks-pass "pass:${JMGO_KS_PASS:?set JMGO_KS_PASS}" --key-pass "pass:${JMGO_KS_PASS}" --ks-key-alias jmgotemp \
+"$BT/apksigner" sign --ks "$KS" --ks-pass pass:jmgotemp --key-pass pass:jmgotemp --ks-key-alias jmgotemp \
   --out build/JMGO-Temp.apk build/aligned.apk
 "$BT/apksigner" verify build/JMGO-Temp.apk && ls -la build/JMGO-Temp.apk

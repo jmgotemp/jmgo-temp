@@ -479,6 +479,26 @@ public final class Monitor {
         try { return Integer.parseInt(s.trim()); } catch (Exception e) { return null; }
     }
 
+    /** Живая диафрагма при динамике: F по позиции переднего мотора, интерполяция по его кривой
+     * MOTOR_CURVE_CONFIG (как DualMotorDevice.getSubDevicePosition в hippo). F-число из 0x213 —
+     * запрошенная ступень, при динамике не меняется; позицию мотора hippo пишет в Settings.System. */
+    private Double apertureLive(JSONObject lim, int pos) {
+        JSONArray curve = lim.optJSONArray("aperture_live_curve");
+        JSONArray gears = lim.optJSONArray("aperture_gears");
+        if (curve == null || gears == null || curve.length() != gears.length() || curve.length() < 2) return null;
+        double p0 = curve.optDouble(0), pN = curve.optDouble(curve.length() - 1);
+        if (pos <= p0) return gears.optJSONArray(0).optDouble(0);
+        if (pos >= pN) return gears.optJSONArray(gears.length() - 1).optDouble(0);
+        for (int i = 0; i < curve.length() - 1; i++) {
+            double a = curve.optDouble(i), b = curve.optDouble(i + 1);
+            if (pos >= a && pos <= b) {
+                double fa = gears.optJSONArray(i).optDouble(0), fb = gears.optJSONArray(i + 1).optDouble(0);
+                return b == a ? fa : fa + (fb - fa) * (pos - a) / (b - a);
+            }
+        }
+        return null;
+    }
+
     private static Double num(String s) {
         try {
             double v = Double.parseDouble(s);
@@ -610,6 +630,34 @@ public final class Monitor {
                     l.put("value_max", a);
                 }
                 l.put("from_firmware", true);
+                List<double[]> apGear = rows(xml, "DISPLAY_APERTURE_GEAR_CONFIG");
+                if (!apGear.isEmpty()) {
+                    JSONArray ag = new JSONArray();
+                    for (double[] r : apGear) if (r.length >= 2 && r[1] >= 0) ag.put(new JSONArray().put(r[0]).put(r[1]));
+                    l.put("aperture_gears", ag);
+                }
+                // Живая диафрагма при динамике: передний мотор ("aperture_motor") и его кривая MOTOR_CURVE_CONFIG.
+                // DynamicAperturePolicy водит его напрямую по APL сцены, а позицию hippo пишет в
+                // Settings.System motor_position_<имя> после каждого перемещения (MotorDevice.setPosition).
+                JSONArray agLive = l.optJSONArray("aperture_gears");
+                if (agLive != null && agLive.length() >= 2) {
+                    Matcher mn = Pattern.compile("key=\"MOTOR_DEVICE_NAME_CONFIG\"[^>]*>(.*?)</setting-array>", Pattern.DOTALL).matcher(xml);
+                    List<double[]> curves = rows(xml, "MOTOR_CURVE_CONFIG");
+                    if (mn.find()) {
+                        Matcher mi = Pattern.compile("<item>\\s*([^<\\s]+)\\s*</item>").matcher(mn.group(1));
+                        int idx = 0;
+                        while (mi.find()) {
+                            if ("aperture_motor".equals(mi.group(1)) && idx < curves.size() && curves.get(idx).length == agLive.length()) {
+                                JSONArray cv = new JSONArray();
+                                for (double v : curves.get(idx)) cv.put((int) v);
+                                l.put("aperture_live_curve", cv);
+                                l.put("aperture_live_motor", mi.group(1));
+                                break;
+                            }
+                            idx++;
+                        }
+                    }
+                }
                 if (configName != null) l.put("config", configName);
             }
         } catch (Exception ignored) {}
@@ -864,6 +912,19 @@ public final class Monitor {
         if (bPct != null && bPct >= 0) { s.put("brightness_menu", menuLevel(bPct)); s.put("brightness_exact", true); }
         Integer ap = getInt(IDX_APERTURE);
         if (ap != null && ap > 0) s.put("aperture", ap / 100.0);
+        // Динамическая диафрагма: F-число (0x213) — запрошенная ступень, при динамике статично.
+        // Передний мотор водит DynamicAperturePolicy по яркости сцены; живую позицию hippo пишет
+        // в Settings.System motor_position_<имя> после каждого перемещения (MotorDevice.setPosition).
+        try {
+            int dyn = android.provider.Settings.System.getInt(ctx.getContentResolver(), "dynamic_aperture_enabled", -1);
+            if (dyn == 1) {
+                s.put("aperture_dyn", true);
+                String motor = lim.optString("aperture_live_motor", "aperture_motor");
+                int pos = android.provider.Settings.System.getInt(ctx.getContentResolver(), "motor_position_" + motor, -1);
+                Double lf = pos >= 0 ? apertureLive(lim, pos) : null;
+                if (lf != null) { s.put("aperture_live", Math.round(lf * 10) / 10.0); s.put("aperture_pos", pos); }
+            }
+        } catch (Throwable ignored) {}
         int modeNow = s.optInt("brightness_mode", -1);
         boolean fixedMode = modeNow == 15 || modeNow == 16 || modeNow == 22 || modeNow == 23;
         Integer curLevel = null;

@@ -70,7 +70,7 @@ def find_adb() -> str:
     return "adb"
 
 
-VERSION = "1.6.2"  # та же нумерация, что у APK JMGO Temp
+VERSION = "1.6.3"  # та же нумерация, что у APK JMGO Temp
 
 ADB = find_adb()
 TARGET = ""  # IP:порт из командной строки (необязательно)
@@ -175,6 +175,7 @@ echo "picture_backlight=$(settings get global picture_backlight 2>/dev/null)"
 echo "picture_mode=$(settings get global picture_mode 2>/dev/null)"
 echo "dynamic_black=$(settings get system dynamic_black_enabled 2>/dev/null)"
 echo "motor_positions=$(settings list system 2>/dev/null | grep '^motor_position_' | tr '\n' ' ')"
+echo "dynamic_aperture=$(settings get system dynamic_aperture_enabled 2>/dev/null)"
 # сырые отсчеты встроенного АЦП: по ним hippo считает температуру объектива (TEMPERATURE_LENS_CHANNEL_MUX)
 for f in /sys/bus/iio/devices/iio:device*/name; do
   [ "$(cat "$f" 2>/dev/null)" = "1c020a00.saradc" ] || continue
@@ -404,6 +405,14 @@ def parse_hippo_config(xml: str, file_name: str) -> dict:
     aid = _float_list(xml, "DISPLAY_BRIGHTNESS_APERTURE_ID")
     if aid and 0 <= int(aid[0]) < len(names):
         limits["_aperture_motor"] = names[int(aid[0])]
+    # Живая диафрагма при динамике: передний мотор "aperture_motor" и его кривая MOTOR_CURVE_CONFIG.
+    # DynamicAperturePolicy водит его по APL сцены; позиция — Settings.System motor_position_aperture_motor.
+    if "aperture_motor" in names:
+        idx = names.index("aperture_motor")
+        curves = _float_rows(xml, "MOTOR_CURVE_CONFIG")
+        gears_n = len(limits.get("_aperture_gears") or [])
+        if idx < len(curves) and gears_n >= 2 and len(curves[idx]) == gears_n:
+            limits["_aperture_live_curve"] = curves[idx]
     # Объектив: {канал АЦП, R, B, mux, делитель} на встроенном АЦП (SAR_IIO_DEVICE); на N5 Pro/UM/Iris так и настроено
     lens = _float_list(xml, "TEMPERATURE_LENS_CHANNEL_MUX")
     m = re.search(r'key="SAR_IIO_DEVICE"[^>]*value="([^"]*)"', xml)
@@ -444,6 +453,32 @@ def aperture_gear(limits: dict, positions: str) -> float | None:
         return None
     pos = int(m.group(1))
     return min(gears, key=lambda g: abs(g[1] - pos))[0]
+
+
+def aperture_live(limits: dict, positions: str, dyn: int) -> float | None:
+    """Живая диафрагма при динамике: позиция переднего мотора из Settings.System motor_position_aperture_motor
+    (hippo пишет её после каждого перемещения, MotorDevice.setPosition), F — интерполяция по кривой
+    MOTOR_CURVE_CONFIG этого мотора (как DualMotorDevice.getSubDevicePosition). F-число 0x213 при динамике статично.
+    Показываем только при включённой динамической диафрагме; нет кривой или позиции — None."""
+    if dyn != 1:
+        return None
+    curve, gears = limits.get("_aperture_live_curve"), limits.get("_aperture_gears") or []
+    if not curve or len(curve) != len(gears) or len(curve) < 2:
+        return None
+    m = re.search(r"(?:^|\s)motor_position_aperture_motor=(-?\d+)", positions or "")
+    if not m:
+        return None
+    pos = int(m.group(1))
+    fs = [g[0] for g in gears]
+    if pos <= curve[0]:
+        return round(fs[0], 1)
+    if pos >= curve[-1]:
+        return round(fs[-1], 1)
+    for i in range(len(curve) - 1):
+        if curve[i] <= pos <= curve[i + 1]:
+            t = (pos - curve[i]) / (curve[i + 1] - curve[i]) if curve[i + 1] != curve[i] else 0.0
+            return round(fs[i] + t * (fs[i + 1] - fs[i]), 1)
+    return None
 
 
 def dlp_version_int(text: str) -> int:
@@ -952,6 +987,7 @@ def parse_snapshot(serial: str) -> dict:
         "picture_mode": data.get("picture_mode", ""),
         "dynamic_black": integer("dynamic_black", -1),
         "motor_positions": data.get("motor_positions", ""),
+        "dynamic_aperture": integer("dynamic_aperture", -1),
         "saradc": data.get("saradc", ""),
         "uptime": integer("uptime"),
         "load_1m": load_1m,
@@ -1052,9 +1088,20 @@ def enrich(snapshot: dict, limits: dict) -> None:
         snapshot["al_enabled"] = al == 1
     if cur_level is not None and (al == 1 or ((al is None or al < 0) and cur_level != snapshot.get("brightness_menu"))):
         snapshot["brightness_actual"] = cur_level
-    ap = aperture_gear(limits, snapshot.pop("motor_positions", ""))
+    positions = snapshot.pop("motor_positions", "")
+    ap = aperture_gear(limits, positions)
     if ap:
         snapshot["aperture"] = ap
+    # Динамическая диафрагма: F-число — запрошенная ступень (статично), живое положение переднего мотора — отдельно
+    dyn_ap = snapshot.pop("dynamic_aperture", -1)
+    if dyn_ap == 1:
+        snapshot["aperture_dyn"] = True
+    ap_live = aperture_live(limits, positions, dyn_ap)
+    if ap_live is not None:
+        snapshot["aperture_live"] = ap_live
+        mpos = re.search(r"(?:^|\s)motor_position_aperture_motor=(-?\d+)", positions or "")
+        if mpos:
+            snapshot["aperture_pos"] = int(mpos.group(1))
 
     # частота процессора и троттлинг: система снижает потолок частоты (scaling_max_freq) или включает охлаждение
     hw, cap, fq = snapshot.get("freq_hw"), snapshot.get("freq_cap"), snapshot.get("freq")
@@ -1156,8 +1203,7 @@ def poll() -> None:
         time.sleep(2)
 
 
-HTML = r'''
-<!doctype html>
+HTML = r'''<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
@@ -1345,8 +1391,8 @@ html.narrow .chart canvas{flex:none;height:260px}
 <div class="ov-pv"><div class="ov-sc" id="ovSc"><div class="ov-box" id="ovBox"></div></div></div><div class="wn-btns"><span class="wn-hint" data-i="wnBack"></span></div></div></div>
 <div id="upd" onclick="if(event.target===this)closeUpd()"><div class="wn-box" id="updBox"><div class="up-wrap"><div class="up-qr"><svg viewBox="0 0 41 41"><path fill="#fff" d="M0 0h41v41h-41z"/><path stroke="#000" d="M4 4.5h7m1 0h3m5 0h3m2 0h2m3 0h7m-33 1h1m5 0h1m1 0h1m2 0h1m4 0h1m3 0h1m5 0h1m5 0h1m-33 1h1m1 0h3m1 0h1m4 0h2m1 0h1m1 0h1m3 0h2m4 0h1m1 0h3m1 0h1m-33 1h1m1 0h3m1 0h1m2 0h2m4 0h1m1 0h1m1 0h4m3 0h1m1 0h3m1 0h1m-33 1h1m1 0h3m1 0h1m2 0h6m1 0h1m2 0h3m1 0h1m2 0h1m1 0h3m1 0h1m-33 1h1m5 0h1m2 0h1m1 0h3m3 0h1m2 0h2m4 0h1m5 0h1m-33 1h7m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h7m-23 1h1m1 0h1m1 0h1m4 0h1m-19 1h1m4 0h5m2 0h3m1 0h1m5 0h1m1 0h1m5 0h2m-31 1h1m1 0h1m2 0h1m3 0h1m1 0h1m2 0h1m1 0h2m1 0h3m4 0h3m-29 1h2m2 0h2m1 0h1m5 0h4m3 0h1m1 0h2m2 0h1m1 0h2m-32 1h5m2 0h2m1 0h1m1 0h1m3 0h1m2 0h1m2 0h1m1 0h8m-32 1h1m2 0h1m1 0h3m1 0h3m3 0h1m1 0h2m5 0h1m1 0h2m4 0h1m-33 1h1m4 0h1m3 0h1m2 0h2m2 0h1m1 0h6m2 0h2m1 0h1m1 0h2m-31 1h1m1 0h3m3 0h1m4 0h4m1 0h1m1 0h1m2 0h2m2 0h3m-32 1h1m1 0h1m1 0h2m1 0h1m1 0h1m2 0h3m1 0h1m1 0h1m1 0h1m1 0h1m2 0h1m1 0h1m1 0h2m1 0h1m-31 1h1m3 0h1m6 0h5m4 0h1m1 0h2m1 0h3m2 0h1m-32 1h3m1 0h1m1 0h1m2 0h2m1 0h1m1 0h1m1 0h1m1 0h2m2 0h1m2 0h1m2 0h2m1 0h1m-32 1h2m2 0h4m2 0h1m1 0h3m1 0h1m1 0h1m2 0h3m2 0h1m1 0h2m1 0h1m-33 1h1m1 0h1m1 0h2m1 0h2m1 0h2m2 0h1m3 0h3m4 0h2m1 0h3m-28 1h5m3 0h1m7 0h1m2 0h1m1 0h1m2 0h3m1 0h1m-32 1h1m1 0h1m6 0h1m1 0h2m3 0h1m1 0h2m2 0h2m3 0h2m1 0h1m-31 1h1m2 0h1m2 0h1m1 0h1m1 0h4m1 0h1m1 0h1m2 0h1m3 0h2m1 0h2m1 0h2m-32 1h1m3 0h1m2 0h2m3 0h2m1 0h1m1 0h1m2 0h1m1 0h1m2 0h2m1 0h1m1 0h1m1 0h1m-33 1h7m3 0h1m1 0h1m1 0h1m1 0h2m1 0h2m2 0h7m-22 1h2m3 0h3m3 0h1m3 0h2m3 0h1m1 0h3m-33 1h7m1 0h6m1 0h1m1 0h1m2 0h5m1 0h1m1 0h1m1 0h2m-32 1h1m5 0h1m2 0h1m1 0h1m1 0h1m2 0h1m1 0h1m4 0h2m3 0h4m-32 1h1m1 0h3m1 0h1m7 0h4m1 0h1m2 0h1m1 0h6m1 0h2m-33 1h1m1 0h3m1 0h1m4 0h1m3 0h7m1 0h3m1 0h3m2 0h1m-33 1h1m1 0h3m1 0h1m3 0h6m2 0h3m2 0h1m1 0h1m1 0h2m2 0h2m-33 1h1m5 0h1m1 0h2m1 0h1m2 0h2m4 0h1m1 0h2m1 0h6m-31 1h7m4 0h1m2 0h1m2 0h3m2 0h4m1 0h1m3 0h1"/></svg></div>
 <div class="up-txt"><div class="up-cur" id="upCur"></div><div class="up-st" id="upSt"></div><div class="up-btns" id="upBtns"></div><div class="up-new" id="upNew" style="display:none"></div>
-<div class="up-note"><span data-i="upNote1"></span><br><span data-i="upNote2"></span></div></div></div>
-<div class="wn-btns"><span class="up-url">github.com/jmgotemp/jmgo-temp/releases</span><span class="wn-hint" data-i="wnBack"></span></div></div></div>
+<div class="up-note"><div class="app-only" data-i="upNote1"></div><div data-i="upNote2"></div></div></div></div>
+<div class="wn-btns"><span class="up-url">github.com/jmgotemp/jmgo-temp/releases</span><span class="wn-hint app-only" data-i="wnBack"></span></div></div></div>
 <div id="donate" onclick="if(event.target===this)closeDonate()"><div class="dn-box"><div class="dn-qr"><svg viewBox="0 0 37 37"><path fill="#fff" d="M0 0h37v37h-37z"/><path stroke="#000" d="M4 4.5h7m2 0h1m1 0h1m1 0h1m2 0h1m2 0h1m2 0h7m-29 1h1m5 0h1m3 0h2m1 0h3m1 0h2m1 0h1m1 0h1m5 0h1m-29 1h1m1 0h3m1 0h1m2 0h1m2 0h2m2 0h5m1 0h1m1 0h3m1 0h1m-29 1h1m1 0h3m1 0h1m2 0h1m1 0h1m1 0h3m2 0h1m3 0h1m1 0h3m1 0h1m-29 1h1m1 0h3m1 0h1m3 0h1m2 0h2m1 0h1m1 0h1m3 0h1m1 0h3m1 0h1m-29 1h1m5 0h1m1 0h3m1 0h3m3 0h2m2 0h1m5 0h1m-29 1h7m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h7m-18 1h2m1 0h1m2 0h4m-21 1h1m2 0h1m1 0h2m1 0h1m2 0h2m2 0h2m4 0h1m1 0h1m-23 1h2m4 0h2m1 0h1m1 0h1m1 0h2m4 0h1m1 0h1m2 0h1m2 0h1m-29 1h1m3 0h1m1 0h1m1 0h5m6 0h1m1 0h1m1 0h1m1 0h3m-26 1h2m1 0h1m3 0h1m4 0h2m2 0h2m1 0h1m4 0h2m-28 1h2m3 0h2m3 0h3m3 0h2m1 0h5m1 0h1m1 0h2m-28 1h1m1 0h1m3 0h1m3 0h1m3 0h6m-20 1h1m2 0h1m1 0h1m2 0h2m6 0h2m6 0h4m-29 1h2m2 0h2m3 0h1m1 0h7m6 0h2m1 0h1m-28 1h3m3 0h1m2 0h2m2 0h2m2 0h2m1 0h1m6 0h1m-26 1h2m1 0h1m2 0h1m1 0h2m4 0h2m3 0h3m1 0h1m2 0h1m-29 1h1m1 0h2m2 0h1m1 0h2m1 0h3m2 0h2m3 0h1m1 0h1m3 0h2m-27 1h2m1 0h1m3 0h1m2 0h2m1 0h1m1 0h5m2 0h1m2 0h2m-29 1h1m5 0h3m1 0h1m3 0h1m4 0h6m1 0h1m-19 1h3m2 0h1m2 0h2m1 0h2m3 0h1m1 0h3m-29 1h7m5 0h3m1 0h1m3 0h1m1 0h1m1 0h1m2 0h1m-28 1h1m5 0h1m1 0h1m4 0h1m1 0h1m3 0h2m3 0h3m-27 1h1m1 0h3m1 0h1m3 0h2m2 0h1m1 0h2m2 0h5m3 0h1m-29 1h1m1 0h3m1 0h1m1 0h2m1 0h4m4 0h2m1 0h6m-28 1h1m1 0h3m1 0h1m2 0h1m1 0h3m2 0h1m2 0h3m2 0h3m1 0h1m-29 1h1m5 0h1m3 0h1m2 0h1m2 0h5m2 0h2m2 0h1m-28 1h7m1 0h1m1 0h4m1 0h1m1 0h1m2 0h1m3 0h2m1 0h1"/></svg></div><div class="dn-txt"><h2 data-i="dnTitle"></h2><p data-i="dnText"></p><div class="dn-url" id="dnUrl">boosty.to/jmgotemp</div><button class="btn" id="dnClose" onclick="closeDonate()" data-i="dnClose"></button></div></div></div>
 <script>
 const IS_APP=typeof Android!=='undefined';
@@ -1374,7 +1420,7 @@ upCheck:'Проверить',upNewT:v=>`Что нового в ${v}`,upMore:n=>`
  toOff:(m,l)=>`DMD: до отключения ${m} °C<br>порог отключения ${l} °C`,toDmd2:(md,ld,lo)=>`до снижения яркости ${md} °C (с ${ld})<br>порог отключения ${lo} °C`,dmdAtDim:(ld,mo,lo)=>`⚠ снижение яркости (с ${ld} °C)<br>до отключения ${mo} °C (порог ${lo})`,dmdAtOff:lo=>`⚠ достигнут порог отключения ${lo} °C`,lensT:'Объектив, °C',toDim:(m,l)=>`до снижения яркости ${m} °C (порог ${l})`,
  stale:s=>`нет свежих данных (${s} с)`,waiting:'жду данные…',module:'модуль',
  fanN:n=>`вент. ${n}`,fanSub:(p,t)=>`работают на ${p}&nbsp;% мощности${t!=null?`<br>автоматика держит лазеры около ${t}&nbsp;°C`:''}`,fanNo:'мощность — нет данных',
- brMax:'Макс.',iris:'диафрагма',current:'ток лазеров',curNo:'ток лазеров недоступен',alNow:n=>`AL 2.0: сейчас ≈${n}/10 по току`,alOn:'AL 2.0 включен',
+ brMax:'Макс.',iris:'диафрагма',dyn:'дин.',current:'ток лазеров',curNo:'ток лазеров недоступен',alNow:n=>`AL 2.0: сейчас ≈${n}/10 по току`,alOn:'AL 2.0 включен',
  e_no_service:'Сервис jmgomiddle-01 не найден — это не проектор JMGO?',e_no_dlp:'DLP-сервис JMGO недоступен.',e_service:'Нет связи с сервисом JMGO.',
  e_connecting:'Подключение к проектору…',e_no_adb:'Не найден adb. Положите jmgo_dash.py в папку platform-tools или установите adb.',
  e_connect:t=>`Не удалось подключиться к ${t}. Проверьте IP:порт в настройках беспроводной отладки.`,
@@ -1400,7 +1446,7 @@ upCheck:'Проверить',upNewT:v=>`Что нового в ${v}`,upMore:n=>`
  tgtBtn:t=>t?`Изменено: ${t} ▾`:'Изменить °C ▾',tgtText:'Температура, которую держат вентиляторы.',tgtAutoTxt:'Дефолт — как в прошивке.',tgtText2:'Ниже — холоднее и громче,\nвыше — тише и горячее.',tgtReset:'Сбросится после перезагрузки проектора.',tgtKeep:'Сохранится после перезагрузки проектора.',
  tgtTiers:'Строк яркости',tgtHeadB:'Яркость',tgtHeadL:(a,b)=>`Лазеры, ${a}–${b}&nbsp;°C`,tgtMiss:'не достигается',fanMiss:t=>`цель ${t}&nbsp;°C не достигается`,
  ovsShow:'Компактный режим',ovsText:'До 3 строк. Что показывать:',ovsData:'Данные',ovsSize:'Размер',ovsBg:'Фон, %',ovNoBg:'нет',
- ovItems:{dmd:'DMD',las:'Лазеры',cpu:'CPU °C',load:'Загрузка CPU',freq:'Частота CPU',fan:'Вентиляторы',br:'Яркость',hdmi:'HDMI'},tgtBoot:'Сохранять после перезагрузки',
+ ovItems:{dmd:'DMD',las:'Лазеры',cpu:'CPU °C',load:'Загрузка CPU',freq:'Частота CPU',fan:'Вентиляторы',br:'Яркость',cur:'Ток лазеров',hdmi:'HDMI'},tgtBoot:'Сохранять после перезагрузки',
  tgtAuto:'дефолт',popDiag:'⚠ Окно не показалось. Пришлите, пожалуйста, фото этой строки:',tgtFail:'Не удалось:',
  wnItems:[['all','Все предупреждения',''],
   ['w_las','Лазеры','за 1,5 °C до снижения яркости'],
@@ -1437,7 +1483,7 @@ upCheck:'Check',upNewT:v=>`What's new in ${v}`,upMore:n=>`… and ${n} more — 
  toOff:(m,l)=>`DMD: ${m} °C to shutdown<br>shutdown limit ${l} °C`,toDmd2:(md,ld,lo)=>`${md} °C to dimming (at ${ld})<br>shutdown limit ${lo} °C`,dmdAtDim:(ld,mo,lo)=>`⚠ dimming active (from ${ld} °C)<br>${mo} °C to shutdown (limit ${lo})`,dmdAtOff:lo=>`⚠ shutdown limit ${lo} °C reached`,lensT:'Lens, °C',toDim:(m,l)=>`${m} °C to dimming (limit ${l})`,
  stale:s=>`no fresh data (${s} s)`,waiting:'waiting for data…',module:'module',
  fanN:n=>`fan ${n}`,fanSub:(p,t)=>`running at ${p}% power${t!=null?`<br>auto control keeps lasers near ${t}&nbsp;°C`:''}`,fanNo:'power — no data',
- brMax:'Max',iris:'aperture',current:'laser current',curNo:'laser current unavailable',alNow:n=>`AL 2.0: now ≈${n}/10 by current`,alOn:'AL 2.0 on',
+ brMax:'Max',iris:'aperture',dyn:'dyn.',current:'laser current',curNo:'laser current unavailable',alNow:n=>`AL 2.0: now ≈${n}/10 by current`,alOn:'AL 2.0 on',
  e_no_service:'Service jmgomiddle-01 not found — is this a JMGO projector?',e_no_dlp:'JMGO DLP service is unavailable.',e_service:'No connection to the JMGO service.',
  e_connecting:'Connecting to the projector…',e_no_adb:'adb not found. Put jmgo_dash.py into the platform-tools folder or install adb.',
  e_connect:t=>`Could not connect to ${t}. Check IP:port in the wireless debugging settings.`,
@@ -1463,7 +1509,7 @@ upCheck:'Check',upNewT:v=>`What's new in ${v}`,upMore:n=>`… and ${n} more — 
  tgtBtn:t=>t?`Changed: ${t} ▾`:'Change °C ▾',tgtText:'Temperature the fans hold.',tgtAutoTxt:'Default is the firmware setting.',tgtText2:'Lower is cooler and louder,\nhigher is quieter and hotter.',tgtReset:'Resets after the projector reboots.',tgtKeep:'Kept after the projector reboots.',
  tgtTiers:'Brightness rows',tgtHeadB:'Brightness',tgtHeadL:(a,b)=>`Lasers, ${a}–${b}&nbsp;°C`,tgtMiss:'not reached',fanMiss:t=>`target ${t}&nbsp;°C not reached`,
  ovsShow:'Compact mode',ovsText:'Up to 3 lines. Show:',ovsData:'Data',ovsSize:'Size',ovsBg:'Background, %',ovNoBg:'none',
- ovItems:{dmd:'DMD',las:'Lasers',cpu:'CPU °C',load:'CPU load',freq:'CPU clock',fan:'Fans',br:'Brightness',hdmi:'HDMI'},tgtBoot:'Keep after reboot',
+ ovItems:{dmd:'DMD',las:'Lasers',cpu:'CPU °C',load:'CPU load',freq:'CPU clock',fan:'Fans',br:'Brightness',cur:'Laser current',hdmi:'HDMI'},tgtBoot:'Keep after reboot',
  tgtAuto:'default',popDiag:'⚠ The window did not appear. Please send a photo of this line:',tgtFail:'Failed:',
  wnItems:[['all','All warnings',''],
   ['w_las','Lasers','1.5 °C before dimming'],
@@ -1674,7 +1720,8 @@ function render(r){
   if(fixed)big=T('brMax');
   else if(d.brightness_menu!=null)big=`${d.brightness_exact===false?'≈':''}${d.brightness_menu}<span class="unit"> / 10</span>`;
   set('brightness',big);
-  const bs=[];const ml=(T('modes')||{})[mode];const ap=d.aperture>0?`${T('iris')} F${+(+d.aperture).toFixed(1)}`:'';
+  const bs=[];const ml=(T('modes')||{})[mode];let ap=d.aperture>0?`${T('iris')} F${+(+d.aperture).toFixed(1)}`:'';
+  if(ap&&d.aperture_live!=null)ap+=` <b style="color:var(--blue)">≈F${+(+d.aperture_live).toFixed(1)} (${T('dyn')})</b>`;else if(ap&&d.aperture_dyn)ap+=` (${T('dyn')})`;
   if(ml)bs.push(esc(ml)+(ap?' · '+ap:''));else if(ap)bs.push(ap);
   if(!fixed&&d.brightness_actual!=null)bs.push(`<b style="color:var(--blue)">${T('alNow',d.brightness_actual)}</b>`);else if(!fixed&&d.al_enabled)bs.push(T('alOn'));
   if(d.bw_status===2&&mode!==22&&mode!==23)bs.push(T('bwWhite'));
@@ -1717,9 +1764,9 @@ function updOverlayBtn(){if(!IS_APP)return;try{const on=Android.overlayOn(),can=
  if($('ovs').classList.contains('open'))renderOvs();
  $('ovWarn').innerHTML=can?'':`<div class="alert">${T('ovWarn')}<br><b>adb shell appops set ${esc(typeof Android.pkg==='function'?Android.pkg():'io.github.jmgotemp')} SYSTEM_ALERT_WINDOW allow</b></div>`}catch(e){}}
 // Компактный режим (с 1.6.1): одна кнопка в шапке, в окне — вкл/выкл, что показывать (до 3 строк), размер, фон, угол
-const OV_KEYS=['dmd','las','cpu','load','freq','fan','br','hdmi'],OV_SIZE=[8,10,12],OV_BG=[0,40,60,80,100],OV_CORN=['tl','tr','bl','br'];
+const OV_KEYS=['dmd','las','cpu','load','freq','fan','br','cur','hdmi'],OV_SIZE=[8,10,12],OV_BG=[0,40,60,80,100],OV_CORN=['tl','tr','bl','br'];
 let OVP=null;
-function ovGet(){try{OVP=JSON.parse(Android.ovPrefs())}catch(e){}OVP=Object.assign({items:'dmd,las,cpu,fan,br,hdmi',size:10,bg:80,corner:'tr'},OVP||{});OVP.size=Math.max(8,Math.min(12,+OVP.size));if(OVP.size%2)OVP.size=OVP.size>10?12:10}
+function ovGet(){try{OVP=JSON.parse(Android.ovPrefs())}catch(e){}OVP=Object.assign({items:'dmd,las,cpu,fan,br,cur,hdmi',size:10,bg:80,corner:'tr'},OVP||{});OVP.size=Math.max(8,Math.min(12,+OVP.size));if(OVP.size%2)OVP.size=OVP.size>10?12:10}
 function ovSet(k,v){
  if(k==='items'){const s=new Set(OVP.items.split(','));if(s.has(v)){if(s.size<2)return;s.delete(v)}else s.add(v);OVP.items=OV_KEYS.filter(x=>s.has(x)).join(',')}else OVP[k]=v;
  try{Android.setOvPrefs(OVP.items,+OVP.size,+OVP.bg,OVP.corner)}catch(e){}renderOvs()}
@@ -1735,16 +1782,17 @@ function ovPreview(){const d=last&&last.latest||{},th=d.thermal||{},lim=d.limits
  if(d.throttled)L1.push(`<span class="h">⚠ ${ru?'троттлинг':'throttling'} ${d.freq_cap} ${ru?'МГц':'MHz'}</span>`);
  const du=th.fan_duty,rpm=Math.max(d.fan1||-1,d.fan2||-1);
  if(it.has('fan'))L2.push(g(ru?'Вент ':'Fans ')+(rpm>0?String(rpm).padStart(4)+(ru?' об/мин':' rpm'):'—')+(du&&du.length?g(` (${String(Math.max(...du)).padStart(2)}%)`):''));
- if(it.has('br')){const fx=FIXED_MODES.includes(d.brightness_mode);L2.push(g(ru?'Яркость ':'Brightness ')+(fx?(ru?'макс.':'max'):d.brightness_menu!=null?(d.brightness_exact===false?'≈':'')+d.brightness_menu+'/10'+(d.brightness_actual!=null?`<span class="b"> (AL ≈${d.brightness_actual})</span>`:''):'—')+(d.aperture?' F'+d.aperture:''))}
+ if(it.has('br')){const fx=FIXED_MODES.includes(d.brightness_mode);L2.push(g(ru?'Яркость ':'Brightness ')+(fx?(ru?'макс.':'max'):d.brightness_menu!=null?(d.brightness_exact===false?'≈':'')+d.brightness_menu+'/10'+(d.brightness_actual!=null?`<span class="b"> (AL ≈${d.brightness_actual})</span>`:''):'—')+(d.aperture?' F'+d.aperture+(d.aperture_live!=null?' ≈F'+(+d.aperture_live).toFixed(1):d.aperture_dyn?' ('+T('dyn')+')':''):''))}
+ if(it.has('cur')){const pc=d.laser_current_pct;L2.push(g(ru?'Ток ':'Cur ')+(pc&&pc.length>=3?`<span style="color:#ff6b6b">R${pc[0]}%</span> <span style="color:#5ee08a">G${pc[1]}%</span> <span style="color:#6fa8ff">B${pc[2]}%</span>`:'—'))}
  if(it.has('hdmi')&&d.output_width)L3.push(g(ru?'Вывод ':'Output ')+`${d.output_width>=3840?'4K':d.output_height>=1080?'1080p':d.output_height+'p'} ${d.output_hz||''} ${ru?'Гц':'Hz'}`);
  const box=$('ovBox');box.innerHTML=[L1,L2,L3].filter(l=>l.length).map(l=>l.join('  ')).join('\n')||g('JMGO Temp');
  // drawn at 2x and scaled down: WebView clamps fonts below 8px, which flattened the 12/15/18 difference
- box.style.fontSize=(OVP.size*.1728).toFixed(2)+'vh';box.style.background=`rgba(16,18,22,${OVP.bg/100})`;box.style.textShadow=+OVP.bg?'':'0 0 4px #000,0 0 2px #000';
+ box.style.fontSize=(OVP.size*.1728).toFixed(2)+'vh';box.style.background=`rgba(0,0,0,${OVP.bg/100})`;box.style.textShadow=+OVP.bg?'':'0 0 4px #000,0 0 2px #000';
  const sc=$('ovSc');sc.style.width=Math.ceil(box.offsetWidth/2)+'px';sc.style.height=Math.ceil(box.offsetHeight/2)+'px'}
 function renderOvs(){if(!OVP)ovGet();const a=document.activeElement,fk=a&&$('ovs').contains(a)?a.dataset.k:null,fv=a&&a.dataset.v;let on=false;try{on=Android.overlayOn()}catch(e){}
  $('ovsOn').innerHTML=`<button class="btn wn-row ov-on${on?' on':''}" data-k="on" data-v="1" onclick="ovToggle()"><b>${T(on?'wnOn':'wnOff')}</b><span>${T('ovsShow')}</span></button>`;
  const sel=new Set(OVP.items.split(',')),ch=(k,v,html,on,cls)=>`<button class="btn ov-chip${on?' on':''}${cls||''}" data-k="${k}" data-v="${v}" onclick="ovSet('${k}','${v}')">${html}</button>`;
- $('ovItems').innerHTML=[['dmd','las','fan','br'],['cpu','load','freq','hdmi']].map(r=>'<div>'+r.map(k=>ch('items',k,T('ovItems')[k],sel.has(k))).join('')+'</div>').join('');
+ $('ovItems').innerHTML=[['dmd','las','fan','br','cur'],['cpu','load','freq','hdmi']].map(r=>'<div>'+r.map(k=>ch('items',k,T('ovItems')[k],sel.has(k))).join('')+'</div>').join('');
  $('ovSize').innerHTML=OV_SIZE.map(v=>ch('size',v,`<span style="font-size:2.3vh;display:inline-block;transform:scale(${{8:.5,10:.7,12:1}[v]}) translateY(.1em)">A</span>`,+OVP.size===v,' ov-sz')).join('');
  const bgSel=OV_BG.reduce((a,v)=>Math.abs(v-OVP.bg)<Math.abs(a-OVP.bg)?v:a);
  $('ovBg').innerHTML=OV_BG.map(v=>ch('bg',v,v||T('ovNoBg'),bgSel===v)).join('');
